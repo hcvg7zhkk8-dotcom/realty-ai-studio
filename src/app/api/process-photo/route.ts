@@ -25,6 +25,13 @@ export async function POST(request: Request) {
       );
     }
 
+    const site = request.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") {
+      return NextResponse.json({ error: "Запрос отклонён." }, { status: 403 });
+    }
+    if (Number(request.headers.get("content-length")) > 9 * 1024 * 1024) {
+      return NextResponse.json({ error: "Слишком большой запрос." }, { status: 413 });
+    }
     const form = await request.formData();
     const file = form.get("file");
     if (!(file instanceof File) || !file.type.startsWith("image/")) {
@@ -34,11 +41,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Файл больше 8 МБ. Уменьшите размер фотографии и повторите." }, { status: 413 });
     }
 
-    const resizedImage = await sharp(Buffer.from(await file.arrayBuffer()))
+    const input = Buffer.from(await file.arrayBuffer());
+    const signature = input.subarray(0, 12).toString("hex");
+    if (!/^(ffd8ff|89504e470d0a1a0a|52494646.{8}57454250)/.test(signature)) {
+      return NextResponse.json({ error: "Выберите JPEG, PNG или WebP." }, { status: 415 });
+    }
+    const resizedImage = await sharp(input, { limitInputPixels: 50000000 })
       .rotate()
       .resize(511, 511, { fit: "inside", withoutEnlargement: true })
       .jpeg({ quality: 90 })
-      .toBuffer();
+      .toBuffer().catch(() => null);
+    if (!resizedImage) {
+      return NextResponse.json({ error: "Проверьте файл и размер изображения." }, { status: 400 });
+    }
 
     const prompt = [
       "Edit the supplied real-estate interior photograph. This is a photo enhancement task, not a redesign.",
@@ -68,16 +83,15 @@ export async function POST(request: Request) {
     );
 
     if (!upstream.ok) {
-      const details = await upstream.text();
-      console.error("Cloudflare Workers AI error:", upstream.status, details);
+      console.error("Cloudflare Workers AI error:", upstream.status);
       return NextResponse.json(
-        { error: `Cloudflare AI вернул HTTP ${upstream.status}: ${details.slice(0, 500)}` },
+        { error: `Cloudflare AI вернул HTTP ${upstream.status}` },
         { status: upstream.status >= 500 ? 502 : upstream.status }
       );
     }
 
     const contentType = upstream.headers.get("content-type") || "";
-    if (contentType.startsWith("image/")) {
+    if (/^image\/(png|jpeg|webp)(;|$)/i.test(contentType)) {
       return new Response(await upstream.arrayBuffer(), {
         headers: { "Content-Type": contentType, "Cache-Control": "no-store" }
       });
@@ -86,9 +100,9 @@ export async function POST(request: Request) {
     const payload = await upstream.json() as { result?: { image?: string }; errors?: Array<{ message?: string }> };
     const imageBase64 = payload.result?.image;
     if (!imageBase64) {
-      console.error("Unexpected Cloudflare AI response:", JSON.stringify(payload).slice(0, 1000));
+      console.error("Invalid AI response");
       return NextResponse.json(
-        { error: payload.errors?.[0]?.message || "FLUX не вернул готовое изображение." },
+        { error: "FLUX не вернул готовое изображение." },
         { status: 502 }
       );
     }
@@ -96,10 +110,10 @@ export async function POST(request: Request) {
     return new Response(Buffer.from(imageBase64, "base64"), {
       headers: { "Content-Type": "image/png", "Cache-Control": "no-store" }
     });
-  } catch (error) {
-    console.error("Photo processing failed:", error);
+  } catch {
+    console.error("AI processing failed");
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Ошибка обработки фотографии." },
+      { error: "Ошибка обработки фотографии." },
       { status: 500 }
     );
   }
