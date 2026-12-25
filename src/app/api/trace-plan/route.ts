@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { NextResponse } from "next/server";
 
 const MODEL = "@cf/moondream/moondream3.1-9B-A2B";
@@ -26,6 +27,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "ИИ не подключён. Добавьте CLOUDFLARE_ACCOUNT_ID и CLOUDFLARE_API_TOKEN в Secrets Codespaces." }, { status: 503 });
     }
 
+    const site = request.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") {
+      return NextResponse.json({ error: "Запрос отклонён." }, { status: 403 });
+    }
+    if (Number(request.headers.get("content-length")) > 9 * 1024 * 1024) {
+      return NextResponse.json({ error: "Слишком большой запрос." }, { status: 413 });
+    }
     const form = await request.formData();
     const file = form.get("file");
     if (!(file instanceof File) || !file.type.startsWith("image/")) {
@@ -35,8 +43,20 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Изображение больше 8 МБ. Уменьшите файл и повторите." }, { status: 413 });
     }
 
-    const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
-    const image = `data:${file.type};base64,${base64}`;
+    const input = Buffer.from(await file.arrayBuffer());
+    const signature = input.subarray(0, 12).toString("hex");
+    if (!/^(ffd8ff|89504e470d0a1a0a|52494646.{8}57454250)/.test(signature)) {
+      return NextResponse.json({ error: "Выберите JPEG, PNG или WebP." }, { status: 415 });
+    }
+    const resizedImage = await sharp(input, { limitInputPixels: 50000000 })
+      .rotate()
+      .resize(2048, 2048, { fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "white" }).png()
+      .toBuffer().catch(() => null);
+    if (!resizedImage) {
+      return NextResponse.json({ error: "Проверьте файл и размер изображения." }, { status: 400 });
+    }
+    const image = `data:image/png;base64,${resizedImage.toString("base64")}`;
     const question = `Analyze this apartment floor plan image. Return ONLY valid JSON, no markdown or explanation, with this exact structure: {"marks":[{"type":"wall","x1":0,"y1":0,"x2":1000,"y2":1000}]}. Coordinates must be normalized from 0 to 1000 relative to the FULL image: x grows left to right, y grows top to bottom. Detect only clearly visible architectural line segments: wall segments as type "wall", window openings/lines as type "window", door leaf or door opening arcs as type "door". Split long walls at corners and junctions. Do not invent hidden walls or furniture. Ignore dimensions, labels, furniture, symbols that are not doors/windows, page borders, and shadows. Include as many clear segments as possible, maximum 100. If the image is not a floor plan, return {"marks":[]}. Be conservative: only trace lines that are actually visible.`;
 
     const upstream = await fetch(
@@ -61,15 +81,14 @@ export async function POST(request: Request) {
     );
 
     if (!upstream.ok) {
-      const details = await upstream.text();
-      console.error("Cloudflare plan vision error:", upstream.status, details);
+      console.error("Cloudflare plan vision error:", upstream.status);
       return NextResponse.json({ error: `Cloudflare Vision вернул HTTP ${upstream.status}. Проверьте токен и дневную квоту.` }, { status: upstream.status >= 500 ? 502 : upstream.status });
     }
 
     const payload = await upstream.json() as { result?: { answer?: string }; answer?: string };
     const answer = payload.result?.answer ?? payload.answer;
     if (typeof answer !== "string") {
-      console.error("Unexpected Moondream response:", payload);
+      console.error("Invalid AI response");
       return NextResponse.json({ error: "ИИ вернул неизвестный формат разметки." }, { status: 502 });
     }
 
@@ -88,8 +107,8 @@ export async function POST(request: Request) {
     })) : [];
 
     return NextResponse.json({ marks, model: MODEL });
-  } catch (error) {
-    console.error("Plan tracing failed:", error);
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Ошибка распознавания планировки." }, { status: 500 });
+  } catch {
+    console.error("AI processing failed");
+    return NextResponse.json({ error: "Ошибка распознавания планировки." }, { status: 500 });
   }
 }
